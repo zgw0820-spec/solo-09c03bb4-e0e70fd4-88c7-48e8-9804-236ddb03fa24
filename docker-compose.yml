@@ -1,0 +1,92 @@
+# 维修值班台 SIP 双分机试拨 —— 一键启动
+#   web  : FastAPI 试拨页 + SIP/UDP 客户端（编排两路呼叫）
+#   ext1 : 模拟一号分机 1001（SIP 5060/UDP，控制接口 8080）
+#   ext2 : 模拟二号分机 1002（SIP 5060/UDP，控制接口 8080）
+#
+# 启动：docker compose up --build
+# 页面：http://localhost:8000
+# 分机控制/信令直连（可选）：http://localhost:8081/signaling 、http://localhost:8082/signaling
+
+services:
+  web:
+    build:
+      context: .
+      dockerfile: web/Dockerfile
+    container_name: duty-dial-web
+    environment:
+      SIP_BIND_HOST: "0.0.0.0"
+      SIP_BIND_PORT: "5060"
+      SIP_VIA_HOST: "web"
+      SIP_VIA_PORT: "5060"
+      EXT1_NUMBER: "1001"
+      EXT1_NAME: "一号分机"
+      EXT1_SIP_HOST: "ext1"
+      EXT1_SIP_PORT: "5060"
+      EXT1_HTTP_URL: "http://ext1:8080"
+      EXT2_NUMBER: "1002"
+      EXT2_NAME: "二号分机"
+      EXT2_SIP_HOST: "ext2"
+      EXT2_SIP_PORT: "5060"
+      EXT2_HTTP_URL: "http://ext2:8080"
+    ports:
+      - "8000:8000"
+      # 可选：把本端 SIP/UDP 端口映射到宿主机，便于抓包/外部工具观察
+      - "15060:5060/udp"
+    depends_on:
+      ext1:
+        condition: service_healthy
+      ext2:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+      start_period: 8s
+    restart: unless-stopped
+
+  ext1:
+    build:
+      context: .
+      dockerfile: ext/Dockerfile
+    container_name: duty-dial-ext1
+    environment:
+      EXT_NUMBER: "1001"
+      EXT_NAME: "一号分机"
+      SIP_PORT: "5060"
+      HTTP_PORT: "8080"
+      CONTACT_HOST: "ext1"
+      CONTACT_PORT: "5060"
+    ports:
+      - "8081:8080"
+      - "15061:5060/udp"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+      start_period: 3s
+    restart: unless-stopped
+
+  ext2:
+    build:
+      context: .
+      dockerfile: ext/Dockerfile
+    container_name: duty-dial-ext2
+    environment:
+      EXT_NUMBER: "1002"
+      EXT_NAME: "二号分机"
+      SIP_PORT: "5060"
+      HTTP_PORT: "8080"
+      CONTACT_HOST: "ext2"
+      CONTACT_PORT: "5060"
+    ports:
+      - "8082:8080"
+      - "15062:5060/udp"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+      start_period: 3s
+    restart: unless-stopped

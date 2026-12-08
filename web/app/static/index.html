@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>维修值班台 · SIP 双分机试拨</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">🛠</span>
+      <div>
+        <h1>维修值班台 · 双分机试拨</h1>
+        <p class="sub">SIP/UDP 信令演示 · 首拨 1001 → 补拨 1002 · 首接听决胜 · 落选撤销/BYE</p>
+      </div>
+    </div>
+    <div class="top-meta">
+      <span id="sipListen" class="meta-pill">SIP 监听 …</span>
+      <span class="meta-pill ok" id="webHealth">Web 在线</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- 左：控制台 -->
+    <section class="panel control-panel">
+      <h2>试拨参数</h2>
+      <div class="param-row">
+        <label>
+          <span>补拨时点（首拨后秒）</span>
+          <input type="number" id="secondDelay" value="3" min="0" max="120" step="0.5" />
+        </label>
+        <label>
+          <span>总时限（秒）</span>
+          <input type="number" id="totalTimeout" value="12" min="1" max="180" step="1" />
+        </label>
+      </div>
+
+      <div class="ext-config" data-ext="ext1">
+        <div class="ext-head">
+          <span class="ext-badge a">A · 首拨</span>
+          <strong>一号分机 1001</strong>
+          <span class="ext-target" id="target-ext1">…</span>
+        </div>
+        <label class="field">
+          <span>分机行为</span>
+          <select data-field="mode">
+            <option value="ring" selected>只振铃不接（等撤销）</option>
+            <option value="auto">立即接听</option>
+            <option value="delay_answer">延迟接听</option>
+            <option value="reject">拒接</option>
+            <option value="answer_after_cancel">撤销后迟到接听</option>
+            <option value="race_answer">同步竞速接听（双应答测试）</option>
+          </select>
+        </label>
+        <div class="param-row compact">
+          <label>
+            <span>延迟秒数</span>
+            <input type="number" data-field="delay" value="1.5" min="0" max="60" step="0.1" />
+          </label>
+          <label>
+            <span>拒接码</span>
+            <select data-field="reject_code">
+              <option value="486">486 忙线</option>
+              <option value="603">603 拒绝</option>
+              <option value="480">480 暂不可用</option>
+              <option value="503">503 服务不可用</option>
+            </select>
+          </label>
+        </div>
+        <p class="hint" data-hint>延迟秒数：延迟接听/拒接前等待；“撤销后迟到接听”时作为收到 CANCEL 后的延迟；“同步竞速”用于构造两路同时应答。</p>
+      </div>
+
+      <div class="ext-config" data-ext="ext2">
+        <div class="ext-head">
+          <span class="ext-badge b">B · 补拨</span>
+          <strong>二号分机 1002</strong>
+          <span class="ext-target" id="target-ext2">…</span>
+        </div>
+        <label class="field">
+          <span>分机行为</span>
+          <select data-field="mode">
+            <option value="auto" selected>立即接听</option>
+            <option value="delay_answer">延迟接听</option>
+            <option value="reject">拒接</option>
+            <option value="ring">只振铃不接（等撤销）</option>
+            <option value="answer_after_cancel">撤销后迟到接听</option>
+            <option value="race_answer">同步竞速接听（双应答测试）</option>
+          </select>
+        </label>
+        <div class="param-row compact">
+          <label>
+            <span>延迟秒数</span>
+            <input type="number" data-field="delay" value="0.4" min="0" max="60" step="0.1" />
+          </label>
+          <label>
+            <span>拒接码</span>
+            <select data-field="reject_code">
+              <option value="486" selected>486 忙线</option>
+              <option value="603">603 拒绝</option>
+              <option value="480">480 暂不可用</option>
+              <option value="503">503 服务不可用</option>
+            </select>
+          </label>
+        </div>
+        <p class="hint" data-hint>延迟秒数：延迟接听/拒接前等待；“撤销后迟到接听”时作为收到 CANCEL 后的延迟；“同步竞速”用于构造两路同时应答。</p>
+      </div>
+
+      <div class="btn-row">
+        <button id="dialBtn" class="btn primary">📞 开始试拨</button>
+        <button id="hangupBtn" class="btn danger" disabled>挂断</button>
+      </div>
+
+      <div class="presets">
+        <h3>关键场景一键演示</h3>
+        <div class="preset-grid">
+          <button class="btn ghost" data-preset="backup">① 标准补拨<br><small>1001 振铃 · 1002 接听</small></button>
+          <button class="btn ghost" data-preset="rejectA">② 一号拒接<br><small>二号延迟接听</small></button>
+          <button class="btn ghost" data-preset="rejectB">③ 二号拒接<br><small>一号延迟接听</small></button>
+          <button class="btn ghost" data-preset="bothReject">④ 两路拒接<br><small>报未接通</small></button>
+          <button class="btn ghost" data-preset="timeout">⑤ 总时限未接<br><small>两路撤销</small></button>
+          <button class="btn ghost" data-preset="lateCancel">⑥ 撤销后迟到应答<br><small>ACK+BYE 落选路</small></button>
+          <button class="btn ghost" data-preset="race">⑦ 两路近乎同接<br><small>先应答者胜</small></button>
+          <button class="btn ghost" data-preset="lateDeadline">⑧ 超时后迟到应答<br><small>仍按落选处理</small></button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 右：状态 + 时间线 + 信令 -->
+    <section class="right-col">
+      <div id="statusBanner" class="status-banner idle">
+        <div class="status-main">
+          <span id="statusText">待发起试拨</span>
+          <span id="outcomeText" class="outcome"></span>
+        </div>
+        <div class="status-meta">
+          <span>会话 <code id="sessionId">—</code></span>
+          <span>计时 <code id="elapsed">0.0s</code></span>
+        </div>
+        <div class="leg-chips">
+          <div class="leg-chip" id="chip-A"><span class="dot"></span><b>A · 1001</b><span class="leg-state">未开始</span></div>
+          <div class="leg-chip" id="chip-B"><span class="dot"></span><b>B · 1002</b><span class="leg-state">未开始</span></div>
+        </div>
+      </div>
+
+      <div class="panel timeline-panel">
+        <h2>事件时间线 <span class="tiny">（语义事件）</span></h2>
+        <ol id="timeline" class="timeline"><li class="placeholder">点击“开始试拨”或选择一个关键场景。</li></ol>
+      </div>
+
+      <div class="panel sig-panel">
+        <div class="sig-tabs">
+          <button class="sig-tab active" data-tab="web">本端 SIP 栈 <span class="count" id="count-web">0</span></button>
+          <button class="sig-tab" data-tab="ext1">分机一 1001 实收 <span class="count" id="count-ext1">0</span></button>
+          <button class="sig-tab" data-tab="ext2">分机二 1002 实收 <span class="count" id="count-ext2">0</span></button>
+          <span class="sig-auto">自动刷新 1s</span>
+        </div>
+        <div id="sigView" class="sig-view"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    仅演示 SIP 信令流程（无 RTP/媒体）。模拟分机由 Docker Compose 中两个独立容器提供，
+    可在页内配置拒接 / 延迟接听 / 撤销后应答；各分机实收信令见对应标签页。
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -28,8 +28,9 @@ from sipkit.sipmsg import (
     uri_host_port,
 )
 
-from .config import EXTENSIONS, SIP_VIA_HOST, SIP_VIA_PORT, CALLER_USER, ExtTarget
-from .ctrl_http import http_json
+from . import sipbuild
+from .config import EXTENSIONS, SIP_VIA_HOST, SIP_VIA_PORT, ExtTarget
+from .ctrl_http import configure_extension
 from .models import DialRequest, ExtBehavior
 from .sip_endpoint import SIPEndpoint
 
@@ -174,6 +175,10 @@ class DialManager:
             s.sip_log = s.sip_log[-500:]
 
     # ---------- 发起试拨 ----------
+    def has_running(self) -> bool:
+        """是否有进行中的双路试拨会话（与并发试拨共用一号分机，用于互斥提示）。"""
+        return any(s.status == "running" for s in self.sessions.values())
+
     async def start_dial(self, req: DialRequest) -> Session:
         sid = uuid.uuid4().hex[:8]
         s = Session(id=sid, req=req)
@@ -231,61 +236,28 @@ class DialManager:
 
     @staticmethod
     def _configure_one(base: str, beh: ExtBehavior) -> None:
-        # 等待分机控制接口就绪（容器启动顺序）
-        deadline = time.monotonic() + 20.0
-        last_err: Exception | None = None
-        while time.monotonic() < deadline:
-            try:
-                http_json(f"{base}/healthz", timeout=2.0)
-                break
-            except Exception as e:  # noqa: BLE001
-                last_err = e
-                time.sleep(0.5)
-        else:
-            raise RuntimeError(f"分机控制接口 {base} 不可用: {last_err}")
-        http_json(f"{base}/reset", method="POST", obj={}, timeout=5.0)
-        http_json(
-            f"{base}/mode", method="POST",
-            obj={
+        # 等待分机控制接口就绪（容器启动顺序），清空旧日志并下发本次行为
+        configure_extension(
+            base,
+            {
                 "mode": beh.mode,
                 "delay": beh.delay,
                 "reject_code": beh.reject_code,
                 "late_delay": beh.late_delay,
             },
-            timeout=5.0,
         )
 
     # ---------- 构造与发送 ----------
-    def _via_value(self, branch: str) -> str:
-        return f"SIP/2.0/UDP {SIP_VIA_HOST}:{SIP_VIA_PORT};branch={branch};rport"
-
-    def _from_value(self, leg: Leg) -> str:
-        return f'"DutyDesk" <sip:{CALLER_USER}@{SIP_VIA_HOST}:{SIP_VIA_PORT}>;tag={leg.from_tag}'
-
     def _to_value(self, leg: Leg, received_to: str | None = None) -> str:
-        if received_to and "tag=" in received_to.lower():
-            return received_to
-        tag = f";tag={leg.to_tag}" if leg.to_tag else ""
-        return f'<sip:{leg.target.number}@{leg.target.sip_host}:{leg.target.sip_port}>{tag}'
-
-    def _our_contact(self) -> str:
-        return f'<sip:{CALLER_USER}@{SIP_VIA_HOST}:{SIP_VIA_PORT}>'
+        return sipbuild.to_value(
+            leg.target.number, leg.target.sip_host, leg.target.sip_port,
+            leg.to_tag, received_to,
+        )
 
     def _build_invite(self, leg: Leg) -> SipMessage:
-        req_uri = f"sip:{leg.target.number}@{leg.target.sip_host}:{leg.target.sip_port}"
-        return SipMessage(
-            method="INVITE",
-            request_uri=req_uri,
-            headers=[
-                ("Via", self._via_value(leg.via_branch)),
-                ("From", self._from_value(leg)),
-                ("To", f'<sip:{leg.target.number}@{leg.target.sip_host}:{leg.target.sip_port}>'),
-                ("Call-ID", leg.call_id),
-                ("CSeq", f"{leg.cseq} INVITE"),
-                ("Contact", self._our_contact()),
-                ("Max-Forwards", "70"),
-                ("User-Agent", "DutyDial-FastAPI/1.0 signaling-demo"),
-            ],
+        return sipbuild.build_invite(
+            leg.target.number, leg.target.sip_host, leg.target.sip_port,
+            leg.call_id, leg.from_tag, leg.via_branch, leg.cseq,
         )
 
     def _dial_leg(self, s: Session, slot: str, reason: str) -> None:
@@ -336,20 +308,7 @@ class DialManager:
     def _send_cancel(self, s: Session, leg: Leg, reason: str) -> None:
         if leg.cancel_sent or leg.invite is None:
             return
-        inv = leg.invite
-        cancel = SipMessage(
-            method="CANCEL",
-            request_uri=inv.request_uri,
-            headers=[
-                # CANCEL 必须复用 INVITE 的顶层 Via branch 与 Call-ID
-                ("Via", inv.header("Via", "")),
-                ("From", inv.header("From", "")),
-                ("To", inv.header("To", "")),
-                ("Call-ID", leg.call_id),
-                ("CSeq", f"{leg.cseq} CANCEL"),
-                ("Max-Forwards", "70"),
-            ],
-        )
+        cancel = sipbuild.build_cancel(leg.invite, leg.call_id, leg.cseq)
         data = self.endpoint.send(cancel, leg.target.sip_addr)
         self._log_sip(s, "send", leg.slot, leg.target.sip_addr, data, note="CANCEL")
         leg.cancel_sent = True
@@ -369,17 +328,9 @@ class DialManager:
             if pa["uri"].startswith("sip:"):
                 target = uri_host_port(pa["uri"], leg.target.sip_port)
         leg.contact_addr = target
-        ack = SipMessage(
-            method="ACK",
-            request_uri=f"sip:{leg.target.number}@{target[0]}:{target[1]}",
-            headers=[
-                ("Via", self._via_value(new_branch())),
-                ("From", self._from_value(leg)),
-                ("To", self._to_value(leg, answer.header("To"))),
-                ("Call-ID", leg.call_id),
-                ("CSeq", f"{leg.cseq} ACK"),
-                ("Max-Forwards", "70"),
-            ],
+        ack = sipbuild.build_ack_2xx(
+            leg.target.number, target, leg.call_id, leg.from_tag,
+            self._to_value(leg, answer.header("To")), leg.cseq,
         )
         data = self.endpoint.send(ack, target)
         self._log_sip(s, "send", leg.slot, target, data, note="ACK(2xx)")
@@ -389,17 +340,14 @@ class DialManager:
     def _send_tx_ack(self, s: Session, leg: Leg, resp: SipMessage,
                      peer: tuple[str, int]) -> None:
         """对非 2xx 终态的事务层 ACK（复用 INVITE 的 Via branch）。"""
-        ack = SipMessage(
-            method="ACK",
-            request_uri=f"sip:{leg.target.number}@{leg.target.sip_host}:{leg.target.sip_port}",
-            headers=[
-                ("Via", leg.invite.header("Via", "") if leg.invite else self._via_value(leg.via_branch)),
-                ("From", self._from_value(leg)),
-                ("To", self._to_value(leg, resp.header("To"))),
-                ("Call-ID", leg.call_id),
-                ("CSeq", f"{leg.cseq} ACK"),
-                ("Max-Forwards", "70"),
-            ],
+        invite_via = (
+            leg.invite.header("Via", "") if leg.invite
+            else sipbuild.via_value(leg.via_branch)
+        )
+        ack = sipbuild.build_tx_ack(
+            leg.target.number, leg.target.sip_host, leg.target.sip_port,
+            invite_via, leg.call_id, leg.from_tag,
+            self._to_value(leg, resp.header("To")), leg.cseq,
         )
         data = self.endpoint.send(ack, peer)
         self._log_sip(s, "send", leg.slot, peer, data, note="ACK(终态)")
@@ -411,18 +359,9 @@ class DialManager:
             self.add_event(s, "bye_skip", f"{leg.slot} 路 BYE 已发送过，不重复发起", leg.slot)
             return False
         target = leg.contact_addr or leg.target.sip_addr
-        bye = SipMessage(
-            method="BYE",
-            request_uri=f"sip:{leg.target.number}@{target[0]}:{target[1]}",
-            headers=[
-                ("Via", self._via_value(new_branch())),
-                ("From", self._from_value(leg)),
-                ("To", self._to_value(leg)),
-                ("Call-ID", leg.call_id),
-                ("CSeq", f"{leg.cseq + 1} BYE"),
-                ("Contact", self._our_contact()),
-                ("Max-Forwards", "70"),
-            ],
+        bye = sipbuild.build_bye(
+            leg.target.number, target, leg.call_id, leg.from_tag,
+            leg.to_tag, leg.cseq + 1,
         )
         data = self.endpoint.send(bye, target)
         self._log_sip(s, "send", leg.slot, target, data, note="BYE")

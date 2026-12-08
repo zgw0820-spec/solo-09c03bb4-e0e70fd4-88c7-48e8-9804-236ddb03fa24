@@ -111,8 +111,73 @@
         <button id="hangupBtn" class="btn danger" disabled>挂断</button>
       </div>
 
+      <div class="ext-config burst-config">
+        <div class="ext-head">
+          <span class="ext-badge burst">并发</span>
+          <strong>多路并发试拨 · 一号分机</strong>
+        </div>
+        <p class="hint">选一种分机模式，同时向 1001 发起 2~20 路真实 SIP/UDP 试拨，可指定几路提前撤销；
+          验证分机共享调度——等待线程峰值不随在途来电数增长。
+          （与上方双分机试拨共用一号分机，两者不能同时进行。）</p>
+        <label class="field">
+          <span>分机行为（作用于全部并发路）</span>
+          <select id="burstMode">
+            <option value="delay_answer" selected>延迟接听</option>
+            <option value="auto">立即接听</option>
+            <option value="reject">拒接</option>
+            <option value="ring">只振铃不接（等撤销）</option>
+            <option value="answer_after_cancel">撤销后迟到接听</option>
+            <option value="race_answer">同步竞速接听</option>
+          </select>
+        </label>
+        <div class="param-row compact">
+          <label>
+            <span>延迟秒数</span>
+            <input type="number" id="burstDelay" value="3.0" min="0" max="60" step="0.1" />
+          </label>
+          <label>
+            <span>拒接码</span>
+            <select id="burstRejectCode">
+              <option value="486">486 忙线</option>
+              <option value="603">603 拒绝</option>
+              <option value="480">480 暂不可用</option>
+              <option value="503">503 服务不可用</option>
+            </select>
+          </label>
+        </div>
+        <div class="param-row compact">
+          <label>
+            <span>并发路数（2~20）</span>
+            <input type="number" id="burstCount" value="6" min="2" max="20" step="1" />
+          </label>
+          <label>
+            <span>提前撤销路数</span>
+            <input type="number" id="burstCancelCount" value="2" min="0" max="20" step="1" />
+          </label>
+        </div>
+        <div class="param-row compact">
+          <label>
+            <span>撤销延迟（拨出后秒）</span>
+            <input type="number" id="burstCancelDelay" value="1.0" min="0" max="60" step="0.1" />
+          </label>
+          <label>
+            <span>&nbsp;</span>
+            <button id="burstBtn" class="btn primary">📞📞 开始并发试拨</button>
+          </label>
+        </div>
+        <div class="presets">
+          <h3>并发场景一键演示</h3>
+          <div class="preset-grid">
+            <button class="btn ghost" data-burst-preset="delayPartial">⑨ 并发延迟接听<br><small>8 路 · 3 路提前撤销→487</small></button>
+            <button class="btn ghost" data-burst-preset="cancelAnswer">⑩ 撤销后迟到接听<br><small>6 路全撤销 · 仍回 200</small></button>
+            <button class="btn ghost" data-burst-preset="full20">⑪ 满载 20 路<br><small>共享调度 · 等待线程峰值=1</small></button>
+            <button class="btn ghost" data-burst-preset="rejectBurst">⑫ 并发拒接<br><small>6 路 · 2 路提前撤销</small></button>
+          </div>
+        </div>
+      </div>
+
       <div class="presets">
-        <h3>关键场景一键演示</h3>
+        <h3>关键场景一键演示（双分机）</h3>
         <div class="preset-grid">
           <button class="btn ghost" data-preset="backup">① 标准补拨<br><small>1001 振铃 · 1002 接听</small></button>
           <button class="btn ghost" data-preset="rejectA">② 一号拒接<br><small>二号延迟接听</small></button>
@@ -140,6 +205,44 @@
         <div class="leg-chips">
           <div class="leg-chip" id="chip-A"><span class="dot"></span><b>A · 1001</b><span class="leg-state">未开始</span></div>
           <div class="leg-chip" id="chip-B"><span class="dot"></span><b>B · 1002</b><span class="leg-state">未开始</span></div>
+        </div>
+      </div>
+
+      <div class="panel burst-panel" id="burstPanel" hidden>
+        <h2>并发试拨结果 <span class="tiny" id="burstStatus">—</span></h2>
+        <div class="metric-row">
+          <div class="metric hero">
+            <span class="metric-value" id="mWaitPeak">—</span>
+            <span class="metric-label">分机等待线程峰值</span>
+          </div>
+          <div class="metric">
+            <span class="metric-value" id="mWaitNow">—</span>
+            <span class="metric-label">当前等待线程</span>
+          </div>
+          <div class="metric">
+            <span class="metric-value" id="mTimerPeak">—</span>
+            <span class="metric-label">在途定时器峰值</span>
+          </div>
+          <div class="metric">
+            <span class="metric-value" id="mTimerNow">—</span>
+            <span class="metric-label">当前在途定时器</span>
+          </div>
+          <div class="metric">
+            <span class="metric-value" id="mTasks">—</span>
+            <span class="metric-label">已执行定时任务</span>
+          </div>
+        </div>
+        <div class="burst-summary" id="burstSummary"></div>
+        <div class="burst-table-wrap">
+          <table class="burst-table">
+            <thead>
+              <tr>
+                <th>#</th><th>Call-ID</th><th>计划</th><th>状态</th><th>终态</th>
+                <th>终态实际发出时刻（分机）</th><th>本端收到</th><th>撤销时刻</th>
+              </tr>
+            </thead>
+            <tbody id="burstLegs"></tbody>
+          </table>
         </div>
       </div>
 

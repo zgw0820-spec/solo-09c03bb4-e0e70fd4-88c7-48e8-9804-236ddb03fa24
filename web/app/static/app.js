@@ -56,6 +56,8 @@ let sigData = { web: [], ext1: [], ext2: [] };
 let sigSignature = "";
 let sigStick = true;
 let timelineStick = true;
+let burstId = null;
+let webLogOwner = "dial";   // 本端 SIP 栈标签页当前展示哪类会话：dial / burst
 
 const timelineEl = $("#timeline");
 const sigView = $("#sigView");
@@ -130,6 +132,7 @@ async function startDial(payload) {
     }
     const data = await r.json();
     currentId = data.session_id;
+    webLogOwner = "dial";
     lastTimelineSeq = 0;
     timelineEl.innerHTML = "";
     sigData.web = [];
@@ -222,10 +225,12 @@ function renderSession(s) {
   }
   if (stick) timelineEl.scrollTop = timelineEl.scrollHeight;
 
-  // 本端 SIP 日志
-  sigData.web = s.sip_log || [];
-  $("#count-web").textContent = sigData.web.length;
-  renderSigIfChanged();
+  // 本端 SIP 日志（若当前由并发会话占用展示，则跳过）
+  if (webLogOwner === "dial") {
+    sigData.web = s.sip_log || [];
+    $("#count-web").textContent = sigData.web.length;
+    renderSigIfChanged();
+  }
 }
 
 async function pollSession() {
@@ -289,6 +294,150 @@ function switchTab(tab) {
   renderSig();
 }
 
+/* ---------------- 并发试拨（共享调度演示） ---------------- */
+const BURST_PRESETS = {
+  delayPartial: {
+    count: 8, cancel_count: 3, cancel_delay: 1.0,
+    behavior: { mode: "delay_answer", delay: 2.5, reject_code: 486, late_delay: 0.8 },
+  },
+  cancelAnswer: {
+    count: 6, cancel_count: 6, cancel_delay: 0.8,
+    behavior: { mode: "answer_after_cancel", delay: 0.5, reject_code: 486, late_delay: 1.2 },
+  },
+  full20: {
+    count: 20, cancel_count: 0, cancel_delay: 1.0,
+    behavior: { mode: "auto", delay: 1.5, reject_code: 486, late_delay: 0.8 },
+  },
+  rejectBurst: {
+    count: 6, cancel_count: 2, cancel_delay: 0.8,
+    behavior: { mode: "reject", delay: 1.5, reject_code: 486, late_delay: 0.8 },
+  },
+};
+
+function burstPayload() {
+  const delay = parseFloat($("#burstDelay").value) || 0;
+  return {
+    count: parseInt($("#burstCount").value, 10) || 2,
+    cancel_count: parseInt($("#burstCancelCount").value, 10) || 0,
+    cancel_delay: parseFloat($("#burstCancelDelay").value) || 0,
+    behavior: {
+      mode: $("#burstMode").value,
+      delay,
+      reject_code: parseInt($("#burstRejectCode").value, 10) || 486,
+      late_delay: delay,
+    },
+  };
+}
+
+function applyBurstPreset(name) {
+  const p = BURST_PRESETS[name];
+  if (!p) return;
+  $("#burstCount").value = p.count;
+  $("#burstCancelCount").value = p.cancel_count;
+  $("#burstCancelDelay").value = p.cancel_delay;
+  $("#burstMode").value = p.behavior.mode;
+  $("#burstDelay").value = p.behavior.delay;
+  $("#burstRejectCode").value = p.behavior.reject_code;
+}
+
+async function startBurst(payload) {
+  const btn = $("#burstBtn");
+  btn.disabled = true;
+  try {
+    const r = await fetch("/api/bursts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!r.ok) {
+      let detail = `HTTP ${r.status}`;
+      try { const e = await r.json(); detail = e.detail || detail; } catch (_) { /* ignore */ }
+      throw new Error(detail);
+    }
+    const data = await r.json();
+    burstId = data.session_id;
+    webLogOwner = "burst";
+    $("#burstPanel").hidden = false;
+    $("#burstLegs").innerHTML = "";
+    switchTab("web");
+    await pollBurst();
+  } catch (err) {
+    toast(`发起并发试拨失败：${err.message}`);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function pollBurst() {
+  if (!burstId) return;
+  try {
+    const r = await fetch(`/api/bursts/${burstId}`);
+    if (r.ok) renderBurst(await r.json());
+  } catch (_) { /* 轮询容错 */ }
+}
+
+function fmtRel(t) {
+  return t == null ? "—" : `+${Number(t).toFixed(3)}s`;
+}
+
+function renderBurst(s) {
+  const p = s.params;
+  const sched = s.scheduler || {};
+  $("#burstStatus").textContent =
+    `${s.status === "done" ? "✅ 已结束" : "📞 进行中"} · ${p.mode_label} · ` +
+    `${p.count} 路并发 · ${p.cancel_count} 路提前撤销 · 会话 ${s.id}`;
+
+  // 调度指标：等待线程峰值是本次演示的核心证据
+  $("#mWaitPeak").textContent = sched.waiting_threads_peak ?? "—";
+  $("#mWaitNow").textContent = sched.waiting_threads_now ?? "—";
+  $("#mTimerPeak").textContent = sched.timers_peak ?? "—";
+  $("#mTimerNow").textContent = sched.timers_pending ?? "—";
+  $("#mTasks").textContent = sched.tasks_executed ?? "—";
+  const hero = document.querySelector(".metric.hero .metric-value");
+  if (hero && sched.waiting_threads_peak != null) {
+    hero.classList.toggle("ok", sched.waiting_threads_peak <= 1);
+    hero.classList.toggle("bad", sched.waiting_threads_peak > 1);
+  }
+
+  const sum = s.summary || {};
+  $("#burstSummary").textContent =
+    `终态 ${sum.final ?? 0}/${sum.total ?? 0} 路 · 接听(200) ${sum.answered ?? 0} · ` +
+    `撤销(487) ${sum.canceled ?? 0} · 拒接 ${sum.rejected ?? 0}` +
+    (s.ext_error ? ` · ⚠ 分机指标读取失败：${s.ext_error}` : "");
+
+  const rows = (s.legs || []).map((leg) => {
+    const plan = leg.will_cancel ? `撤销@${p.cancel_delay}s` : "不撤销";
+    const finalCode = leg.final_code ?? "…";
+    const extSent = leg.ext_final_sent_clock
+      ? `<span class="mono">${leg.ext_final_sent_clock}</span> <span class="dim">(${fmtRel(leg.ext_final_sent_t)})</span>`
+      : "—";
+    return `<tr class="st-${leg.state}">` +
+      `<td>${leg.i}</td>` +
+      `<td class="mono">${esc(leg.call_id_short)}</td>` +
+      `<td>${plan}</td>` +
+      `<td>${esc(leg.state_label)}</td>` +
+      `<td class="mono">${finalCode}</td>` +
+      `<td>${extSent}</td>` +
+      `<td class="mono">${fmtRel(leg.final_t)}</td>` +
+      `<td class="mono">${fmtRel(leg.cancel_t)}</td>` +
+      `</tr>`;
+  }).join("");
+  $("#burstLegs").innerHTML = rows;
+
+  // 本端 SIP 栈标签页跟随并发会话
+  if (webLogOwner === "burst") {
+    sigData.web = s.sip_log || [];
+    $("#count-web").textContent = sigData.web.length;
+    renderSigIfChanged();
+  }
+}
+
+$("#burstBtn").addEventListener("click", () => startBurst(burstPayload()));
+$$("[data-burst-preset]").forEach((b) => b.addEventListener("click", () => {
+  applyBurstPreset(b.dataset.burstPreset);
+  startBurst(burstPayload());
+}));
+
 /* ---------------- 初始化 ---------------- */
 async function loadState() {
   try {
@@ -321,7 +470,7 @@ async function healthCheck() {
 $("#dialBtn").addEventListener("click", () => startDial(buildPayload()));
 $("#hangupBtn").addEventListener("click", hangup);
 $$(".sig-tab").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
-$$(".preset-grid .btn").forEach((b) => b.addEventListener("click", () => {
+$$("[data-preset]").forEach((b) => b.addEventListener("click", () => {
   applyPresetToForm(b.dataset.preset);
   startDial(buildPayload());
 }));
@@ -335,6 +484,7 @@ timelineEl.addEventListener("scroll", () => {
 loadState();
 healthCheck();
 setInterval(pollSession, 700);
+setInterval(pollBurst, 700);
 setInterval(() => { pollExtension("ext1"); pollExtension("ext2"); }, 1200);
 pollExtension("ext1");
 pollExtension("ext2");

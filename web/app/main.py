@@ -1,4 +1,4 @@
-"""FastAPI 入口：试拨页、试拨 API、会话快照、分机信令代理。"""
+"""FastAPI 入口：试拨页、试拨 API、并发试拨 API、会话快照、分机信令代理。"""
 from __future__ import annotations
 
 import asyncio
@@ -10,9 +10,10 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from .burst import BurstManager
 from .config import EXTENSIONS
 from .ctrl_http import http_json
-from .models import DialRequest
+from .models import BurstRequest, DialRequest
 from .orchestrator import DialManager
 from .sip_endpoint import SIPEndpoint
 
@@ -32,9 +33,20 @@ async def lifespan(app: FastAPI):
     endpoint = SIPEndpoint(SIP_BIND_HOST, SIP_BIND_PORT)
     await endpoint.start()
     manager = DialManager(endpoint)
-    endpoint.on_message = lambda msg, addr, raw: manager.inbox.put_nowait((msg, addr, raw))
+    burst_manager = BurstManager(endpoint)
+
+    def dispatch(msg, addr, raw) -> None:
+        # 按 Call-ID 路由：双路试拨会话走队列异步处理；并发试拨会话同步处理
+        cid = msg.header("Call-ID") or ""
+        if cid in manager.call_index:
+            manager.inbox.put_nowait((msg, addr, raw))
+        else:
+            burst_manager.handle_message(msg, addr, raw)
+
+    endpoint.on_message = dispatch
     manager.start_worker()
     app.state.manager = manager
+    app.state.burst_manager = burst_manager
     log.info("DutyDial web ready; extensions=%s",
              {k: f"{t.sip_host}:{t.sip_port}" for k, t in EXTENSIONS.items()})
     try:
@@ -70,6 +82,10 @@ async def api_dial(req: DialRequest) -> dict:
     if req.second_dial_delay >= req.total_timeout:
         raise HTTPException(status_code=422,
                             detail="补拨时点（second_dial_delay）必须早于总时限（total_timeout）")
+    burst_manager: BurstManager = app.state.burst_manager
+    if burst_manager.has_running():
+        raise HTTPException(status_code=409,
+                            detail="有并发试拨正在进行，请待其结束后再试拨（两者共用一号分机）")
     manager: DialManager = app.state.manager
     session = await manager.start_dial(req)
     return {"session_id": session.id}
@@ -91,6 +107,58 @@ async def api_hangup(sid: str) -> dict:
         return await manager.hangup(sid)
     except KeyError:
         raise HTTPException(status_code=404, detail="会话不存在") from None
+
+
+# ---------- 并发试拨（共享调度演示） ----------
+@app.post("/api/bursts")
+async def api_burst(req: BurstRequest) -> dict:
+    if req.cancel_count > req.count:
+        raise HTTPException(status_code=422,
+                            detail="提前撤销路数（cancel_count）不能超过并发路数（count）")
+    manager: DialManager = app.state.manager
+    if manager.has_running():
+        raise HTTPException(status_code=409,
+                            detail="有双分机试拨正在进行，请待其结束后再发起并发试拨（两者共用一号分机）")
+    burst_manager: BurstManager = app.state.burst_manager
+    session = await burst_manager.start_burst(req)
+    return {"session_id": session.id}
+
+
+@app.get("/api/bursts/{sid}")
+async def api_burst_snapshot(sid: str) -> dict:
+    burst_manager: BurstManager = app.state.burst_manager
+    s = burst_manager.sessions.get(sid)
+    if s is None:
+        raise HTTPException(status_code=404, detail="并发会话不存在")
+    return burst_manager.snapshot(s)
+
+
+@app.get("/api/extensions/{key}/state")
+async def api_extension_state(key: str) -> dict:
+    """代理分机 /state：配置 + 共享调度指标（等待线程峰值等）。"""
+    target = EXTENSIONS.get(key)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"未知分机 {key}")
+    try:
+        return await asyncio.to_thread(
+            http_json, f"{target.http_url.rstrip('/')}/state"
+        )
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"读取分机 {key} 状态失败: {e}") from e
+
+
+@app.get("/api/extensions/{key}/calls")
+async def api_extension_calls(key: str) -> dict:
+    """代理分机 /calls：每路呼叫的终态与实际发出时刻。"""
+    target = EXTENSIONS.get(key)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"未知分机 {key}")
+    try:
+        return await asyncio.to_thread(
+            http_json, f"{target.http_url.rstrip('/')}/calls"
+        )
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"读取分机 {key} 呼叫列表失败: {e}") from e
 
 
 @app.get("/api/extensions/{key}/signaling")

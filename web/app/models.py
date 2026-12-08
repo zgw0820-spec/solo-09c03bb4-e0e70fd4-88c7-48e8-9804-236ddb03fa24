@@ -34,3 +34,21 @@ class DialRequest(BaseModel):
     total_timeout: float = Field(12.0, ge=1.0, le=180.0)
     ext1: ExtBehavior = Field(default_factory=lambda: ExtBehavior(mode="ring", delay=0.0))
     ext2: ExtBehavior = Field(default_factory=lambda: ExtBehavior(mode="auto", delay=0.4))
+
+
+class BurstRequest(BaseModel):
+    """并发试拨：同时向一号分机发起 count 路真实 SIP/UDP 呼叫。
+
+    其中前 cancel_count 路在拨出 cancel_delay 秒后提前撤销（CANCEL），
+    用于观察共享调度器下多路同时振铃/撤销/接听的行为与等待线程峰值。
+    """
+    # 并发路数（2~20）
+    count: int = Field(6, ge=2, le=20)
+    # 提前撤销的路数（不超过 count，由 API 层校验）
+    cancel_count: int = Field(2, ge=0, le=20)
+    # 拨出后多少秒发起撤销
+    cancel_delay: float = Field(1.0, ge=0.0, le=60.0)
+    # 一号分机（ext1）本次使用的行为模式
+    behavior: ExtBehavior = Field(
+        default_factory=lambda: ExtBehavior(mode="delay_answer", delay=3.0)
+    )

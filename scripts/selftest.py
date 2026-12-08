@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import sys
 import time
 import traceback
@@ -23,13 +24,22 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from sipkit.sipmsg import parse_message  # noqa: E402
+from sipkit.sipmsg import (  # noqa: E402
+    SipMessage,
+    new_branch,
+    new_call_id,
+    new_tag,
+    parse_message,
+    serialize_message,
+)
 
 WEB_BASE = os.environ.get("WEB_BASE", "http://127.0.0.1:8000").rstrip("/")
 EXT_HTTP = {
     "ext1": os.environ.get("EXT1_HTTP", "http://127.0.0.1:8081").rstrip("/"),
     "ext2": os.environ.get("EXT2_HTTP", "http://127.0.0.1:8082").rstrip("/"),
 }
+# 分机 SIP/UDP 直连地址（原始报文场景用）
+EXT1_SIP = os.environ.get("EXT1_SIP", "127.0.0.1:5061")
 
 PASS = 0
 FAIL = 0
@@ -177,6 +187,130 @@ def find_event(s: dict, kind: str, slot: str | None = None):
 
 def wait_ext_settle(seconds: float) -> None:
     time.sleep(seconds)
+
+
+# ---------- 并发试拨辅助 ----------
+def burst(payload: dict) -> str:
+    status, data = http("POST", f"{WEB_BASE}/api/bursts", payload)
+    if status != 200:
+        raise RuntimeError(f"burst 失败 status={status} data={data}")
+    return data["session_id"]
+
+
+def get_burst(sid: str) -> dict:
+    status, data = http("GET", f"{WEB_BASE}/api/bursts/{sid}")
+    if status != 200:
+        raise RuntimeError(f"get burst 失败 {status} {data}")
+    return data
+
+
+def wait_burst_done(sid: str, timeout: float) -> dict:
+    deadline = time.monotonic() + timeout
+    s = {}
+    while time.monotonic() < deadline:
+        s = get_burst(sid)
+        if s["status"] == "done":
+            break
+        time.sleep(0.3)
+    # 等 Web 端补抓分机最终指标（结束后还会抓 3 次，间隔 0.7s）
+    time.sleep(2.5)
+    return get_burst(sid)
+
+
+# ---------- 原始 UDP 直连分机辅助 ----------
+def parse_sip_target(text: str) -> tuple[str, int]:
+    host, _, port = text.rpartition(":")
+    return host, int(port)
+
+
+def raw_uac() -> socket.socket:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.settimeout(0.25)
+    return sock
+
+
+def raw_send(sock: socket.socket, msg: SipMessage, target: tuple[str, int]) -> None:
+    sock.sendto(serialize_message(msg), target)
+
+
+def raw_wait_resp(sock: socket.socket, call_id: str, code: int,
+                  cseq_method: str | None, timeout: float):
+    """在 timeout 内等待指定 Call-ID/状态码/CSeq 方法的响应；返回 (msg, 到达 monotonic)。"""
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, None
+        sock.settimeout(remaining)
+        try:
+            data, _addr = sock.recvfrom(65535)
+        except socket.timeout:
+            return None, None
+        try:
+            msg = parse_message(data)
+        except Exception:  # noqa: BLE001
+            continue
+        if not msg.is_response():
+            continue
+        if (msg.header("Call-ID") or "") != call_id:
+            continue
+        if msg.status_code != code:
+            continue
+        if cseq_method and not (msg.header("CSeq") or "").endswith(f" {cseq_method}"):
+            continue
+        return msg, time.monotonic()
+
+
+def raw_invite(call_id: str, branch: str, from_tag: str, sport: int,
+               target: tuple[str, int]) -> SipMessage:
+    return SipMessage(method="INVITE",
+                      request_uri=f"sip:1001@{target[0]}:{target[1]}",
+                      headers=[
+                          ("Via", f"SIP/2.0/UDP 127.0.0.1:{sport};branch={branch};rport"),
+                          ("From", f'"SelfTest" <sip:selftest@127.0.0.1:{sport}>;tag={from_tag}'),
+                          ("To", f"<sip:1001@{target[0]}:{target[1]}>"),
+                          ("Call-ID", call_id),
+                          ("CSeq", "1 INVITE"),
+                          ("Contact", f"<sip:selftest@127.0.0.1:{sport}>"),
+                          ("Max-Forwards", "70"),
+                      ])
+
+
+def raw_cancel(invite: SipMessage) -> SipMessage:
+    return SipMessage(method="CANCEL", request_uri=invite.request_uri, headers=[
+        ("Via", invite.header("Via", "")),
+        ("From", invite.header("From", "")),
+        ("To", invite.header("To", "")),
+        ("Call-ID", invite.header("Call-ID", "")),
+        ("CSeq", "1 CANCEL"),
+        ("Max-Forwards", "70"),
+    ])
+
+
+def raw_ack_bye_cleanup(sock: socket.socket, invite: SipMessage, resp200: SipMessage,
+                        target: tuple[str, int], sport: int) -> None:
+    """对 200 回 ACK 再 BYE，保持分机对话干净。"""
+    to_header = resp200.header("To") or invite.header("To") or ""
+    ack = SipMessage(method="ACK", request_uri=invite.request_uri, headers=[
+        ("Via", f"SIP/2.0/UDP 127.0.0.1:{sport};branch={new_branch()};rport"),
+        ("From", invite.header("From", "")),
+        ("To", to_header),
+        ("Call-ID", invite.header("Call-ID", "")),
+        ("CSeq", "1 ACK"),
+        ("Max-Forwards", "70"),
+    ])
+    raw_send(sock, ack, target)
+    bye = SipMessage(method="BYE", request_uri=invite.request_uri, headers=[
+        ("Via", f"SIP/2.0/UDP 127.0.0.1:{sport};branch={new_branch()};rport"),
+        ("From", invite.header("From", "")),
+        ("To", to_header),
+        ("Call-ID", invite.header("Call-ID", "")),
+        ("CSeq", "2 BYE"),
+        ("Max-Forwards", "70"),
+    ])
+    raw_send(sock, bye, target)
+    raw_wait_resp(sock, invite.header("Call-ID", ""), 200, "BYE", 2.0)
 
 
 # ---------- 场景 ----------
@@ -517,6 +651,237 @@ def scenario_8_race_both_answer() -> None:
     check(s2["status"] == "ended", "会话结束")
 
 
+def scenario_9_burst_delay_partial_cancel() -> None:
+    """⑨ 并发 8 路延迟接听，3 路提前撤销 → 撤销路 487 且无迟到 200；等待线程峰值=1。"""
+    title = "并发 8 路 · 延迟接听 · 3 路提前撤销（共享调度）"
+    print(f"\n=== 场景 9：{title} ===")
+    payload = {
+        "count": 8, "cancel_count": 3, "cancel_delay": 1.0,
+        "behavior": {"mode": "delay_answer", "delay": 2.5,
+                     "reject_code": 486, "late_delay": 0.8},
+    }
+    sid = burst(payload)
+    s = wait_burst_done(sid, 30)
+    m1 = parsed_ext(ext_signaling("ext1"))
+
+    check(s["status"] == "done", "并发会话已结束", s["status"])
+    check(s["summary"]["answered"] == 5, "5 路接听(200)", str(s["summary"]))
+    check(s["summary"]["canceled"] == 3, "3 路撤销(487)", str(s["summary"]))
+
+    sched = s["scheduler"]
+    check(sched.get("waiting_threads_peak") == 1,
+          "分机等待线程峰值 == 1（共享调度，不随来电数增长）",
+          str(sched))
+    check((sched.get("timers_peak") or 0) >= 8,
+          "在途定时器峰值 >= 8（8 路等待共用 1 个调度线程）",
+          str(sched.get("timers_peak")))
+
+    for leg in s["legs"]:
+        if leg["will_cancel"]:
+            check(leg["final_code"] == 487, f"#{leg['i']} 撤销路终态 487",
+                  str(leg["final_code"]))
+        else:
+            check(leg["final_code"] == 200, f"#{leg['i']} 未撤销路终态 200",
+                  str(leg["final_code"]))
+        check(leg["ext_final_sent_t"] is not None,
+              f"#{leg['i']} 分机侧终态实际发出时刻已记录", str(leg["ext_final_sent_t"]))
+    cancel_times = [leg["ext_final_sent_t"] for leg in s["legs"] if leg["will_cancel"]]
+    answer_times = [leg["ext_final_sent_t"] for leg in s["legs"] if not leg["will_cancel"]]
+    check(all(t is not None and 0.5 <= t <= 2.0 for t in cancel_times),
+          "3 路 487 在撤销时点(~1.0s)附近发出", str(cancel_times))
+    check(all(t is not None and 2.0 <= t <= 3.6 for t in answer_times),
+          "5 路 200 在各自接听时点(~2.5s)发出", str(answer_times))
+
+    check(recv_requests(m1, "INVITE") == 8, "ext1 实收 8 个 INVITE",
+          str(recv_requests(m1, "INVITE")))
+    check(recv_requests(m1, "CANCEL") == 3, "ext1 实收 3 个 CANCEL",
+          str(recv_requests(m1, "CANCEL")))
+    check(sent_responses(m1, 200, "INVITE") == 5, "ext1 发出 5 个 200(INVITE)",
+          str(sent_responses(m1, 200, "INVITE")))
+    check(sent_responses(m1, 487, "INVITE") == 3, "ext1 发出 3 个 487",
+          str(sent_responses(m1, 487, "INVITE")))
+    check(web_sent(s["sip_log"], "INVITE ") == 8, "本端发出 8 个 INVITE",
+          str(web_sent(s["sip_log"], "INVITE ")))
+
+
+def scenario_10_burst_answer_after_cancel() -> None:
+    """⑩ 并发 6 路全部提前撤销，撤销后接听模式：按首次 CANCEL 时刻起算延时回 200。"""
+    title = "并发 6 路全撤销 · 撤销后迟到接听（按首次 CANCEL 起算）"
+    print(f"\n=== 场景 10：{title} ===")
+    payload = {
+        "count": 6, "cancel_count": 6, "cancel_delay": 0.8,
+        "behavior": {"mode": "answer_after_cancel", "delay": 0.5,
+                     "reject_code": 486, "late_delay": 1.2},
+    }
+    sid = burst(payload)
+    s = wait_burst_done(sid, 30)
+    m1 = parsed_ext(ext_signaling("ext1"))
+
+    check(s["status"] == "done", "并发会话已结束", s["status"])
+    check(s["summary"]["answered"] == 6, "6 路全部（迟到）接听", str(s["summary"]))
+    check(s["scheduler"].get("waiting_threads_peak") == 1,
+          "分机等待线程峰值 == 1", str(s["scheduler"]))
+
+    deltas = []
+    for leg in s["legs"]:
+        check(leg["final_code"] == 200, f"#{leg['i']} 终态 200（撤销后迟到接听）",
+              str(leg["final_code"]))
+        sent_t, cancel_t = leg["ext_final_sent_t"], leg["ext_first_cancel_t"]
+        check(sent_t is not None and cancel_t is not None,
+              f"#{leg['i']} 分机记录首次撤销与终态发出时刻")
+        if sent_t is not None and cancel_t is not None:
+            deltas.append(round(sent_t - cancel_t, 3))
+    check(all(0.8 <= d <= 1.7 for d in deltas) and len(deltas) == 6,
+          "6 路 200 均在首次 CANCEL 后 ~1.2s 发出", str(deltas))
+
+    check(sent_responses(m1, 200, "CANCEL") == 6, "ext1 对 6 个 CANCEL 回 200",
+          str(sent_responses(m1, 200, "CANCEL")))
+    check(sent_responses(m1, 200, "INVITE") == 6, "ext1 迟到发出 6 个 200(INVITE)",
+          str(sent_responses(m1, 200, "INVITE")))
+    check(sent_responses(m1, 487, "INVITE") == 0, "撤销后接听模式不发 487",
+          str(sent_responses(m1, 487, "INVITE")))
+    check(recv_requests(m1, "BYE") == 6, "6 路接听对话各收 1 个 BYE 清理",
+          str(recv_requests(m1, "BYE")))
+
+
+def scenario_11_raw_retransmit_and_cancel() -> None:
+    """⑪ 原始 UDP 直连分机：INVITE 重传重发最近应答且计时照常；
+    延迟接听在接听前 CANCEL → 487 且原定时点不再发 200；
+    撤销后接听按首次 CANCEL 起算。"""
+    title = "分机直测：INVITE 重传 / 接听前撤销 / 首次 CANCEL 起算"
+    print(f"\n=== 场景 11：{title} ===")
+    target = parse_sip_target(EXT1_SIP)
+    base = EXT_HTTP["ext1"]
+
+    # ---- A. INVITE 重传：重发最近一次应答，原计时照常 ----
+    http("POST", f"{base}/reset", {})
+    status, _ = http("POST", f"{base}/mode",
+                     {"mode": "delay_answer", "delay": 2.0, "late_delay": 0.8})
+    check(status == 200, "设置 ext1 为延迟接听(2.0s)")
+    sock = raw_uac()
+    sport = sock.getsockname()[1]
+    cid_a = f"rtx-{new_call_id()}"
+    invite = raw_invite(cid_a, new_branch(), new_tag(), sport, target)
+    invite_bytes = serialize_message(invite)
+
+    t0 = time.monotonic()
+    sock.sendto(invite_bytes, target)
+    r100, _ = raw_wait_resp(sock, cid_a, 100, "INVITE", 2.0)
+    check(r100 is not None, "A: 收到 100 Trying")
+    r180, _ = raw_wait_resp(sock, cid_a, 180, "INVITE", 2.0)
+    check(r180 is not None, "A: 收到 180 Ringing")
+
+    sock.sendto(invite_bytes, target)  # 重传同一 INVITE
+    r180b, _ = raw_wait_resp(sock, cid_a, 180, "INVITE", 1.5)
+    check(r180b is not None, "A: 重传后分机重发最近一次应答(180)")
+    if r180 is not None and r180b is not None:
+        check((r180b.header("To") or "") == (r180.header("To") or "")
+              and (r180b.header("CSeq") or "") == "1 INVITE",
+              "A: 重发的 180 与原 180 一致（同 To tag/CSeq）")
+
+    r200, t200 = raw_wait_resp(sock, cid_a, 200, "INVITE", 4.0)
+    check(r200 is not None, "A: 收到 200 OK")
+    if t200 is not None:
+        dt = t200 - t0
+        check(1.7 <= dt <= 2.8, "A: 200 仍按首个 INVITE 的原定时点(~2.0s)发出", f"{dt:.3f}s")
+    if r200 is not None:
+        raw_ack_bye_cleanup(sock, invite, r200, target, sport)
+    sock.close()
+
+    # ---- B. 延迟接听在接听前收到 CANCEL → 487，原定时点不再发 200 ----
+    http("POST", f"{base}/mode",
+         {"mode": "delay_answer", "delay": 2.5, "late_delay": 0.8})
+    sock = raw_uac()
+    sport = sock.getsockname()[1]
+    cid_b = f"cancel-{new_call_id()}"
+    invite_b = raw_invite(cid_b, new_branch(), new_tag(), sport, target)
+    t0 = time.monotonic()
+    raw_send(sock, invite_b, target)
+    r100, _ = raw_wait_resp(sock, cid_b, 100, "INVITE", 2.0)
+    r180, _ = raw_wait_resp(sock, cid_b, 180, "INVITE", 2.0)
+    check(r100 is not None and r180 is not None, "B: 100/180 已收")
+
+    while time.monotonic() - t0 < 1.0:
+        time.sleep(0.02)
+    raw_send(sock, raw_cancel(invite_b), target)
+    rc200, _ = raw_wait_resp(sock, cid_b, 200, "CANCEL", 2.0)
+    check(rc200 is not None, "B: CANCEL 收到 200")
+    r487, t487 = raw_wait_resp(sock, cid_b, 487, "INVITE", 2.0)
+    check(r487 is not None, "B: INVITE 以 487 结束")
+    # 原定时点(2.5s)之后仍不应有 200(INVITE)
+    late200, _ = raw_wait_resp(sock, cid_b, 200, "INVITE", max(0.1, 3.4 - (time.monotonic() - t0)))
+    check(late200 is None, "B: 原定时点过后未再发出 200（接听已被撤销）")
+    sock.close()
+
+    # ---- C. 撤销后接听：按首次 CANCEL 时刻起算，重复 CANCEL 不重排 ----
+    http("POST", f"{base}/mode",
+         {"mode": "answer_after_cancel", "delay": 0.5, "late_delay": 1.0})
+    sock = raw_uac()
+    sport = sock.getsockname()[1]
+    cid_c = f"firstcancel-{new_call_id()}"
+    invite_c = raw_invite(cid_c, new_branch(), new_tag(), sport, target)
+    t0 = time.monotonic()
+    raw_send(sock, invite_c, target)
+    raw_wait_resp(sock, cid_c, 180, "INVITE", 2.0)
+
+    while time.monotonic() - t0 < 0.4:
+        time.sleep(0.02)
+    raw_send(sock, raw_cancel(invite_c), target)   # 首次 CANCEL @0.4s
+    t_first = time.monotonic()
+    rc1, _ = raw_wait_resp(sock, cid_c, 200, "CANCEL", 2.0)
+    check(rc1 is not None, "C: 首次 CANCEL 收到 200")
+    while time.monotonic() - t0 < 1.0:
+        time.sleep(0.02)
+    raw_send(sock, raw_cancel(invite_c), target)   # 重复 CANCEL @1.0s
+    rc2, _ = raw_wait_resp(sock, cid_c, 200, "CANCEL", 2.0)
+    check(rc2 is not None, "C: 重复 CANCEL 仍回 200")
+
+    r200c, t200c = raw_wait_resp(sock, cid_c, 200, "INVITE", 4.0)
+    check(r200c is not None, "C: 撤销后仍收到 200(INVITE)")
+    if t200c is not None:
+        dt = t200c - t_first
+        check(0.75 <= dt <= 1.45,
+              "C: 200 在首次 CANCEL 后 ~1.0s 发出（未按重复 CANCEL 重排）",
+              f"{dt:.3f}s")
+    if r200c is not None:
+        raw_ack_bye_cleanup(sock, invite_c, r200c, target, sport)
+    sock.close()
+
+
+def scenario_12_burst_full_20_shared_scheduler() -> None:
+    """⑫ 满载 20 路并发：全部接听；等待线程峰值=1、在途定时器峰值≥20。"""
+    title = "满载 20 路并发 · 共享调度指标"
+    print(f"\n=== 场景 12：{title} ===")
+    payload = {
+        "count": 20, "cancel_count": 0, "cancel_delay": 1.0,
+        "behavior": {"mode": "auto", "delay": 1.5,
+                     "reject_code": 486, "late_delay": 0.8},
+    }
+    sid = burst(payload)
+    s = wait_burst_done(sid, 40)
+
+    check(s["status"] == "done", "并发会话已结束", s["status"])
+    check(s["summary"]["answered"] == 20, "20 路全部接听", str(s["summary"]))
+    sched = s["scheduler"]
+    check(sched.get("waiting_threads_peak") == 1,
+          "20 路在途时等待线程峰值仍为 1", str(sched))
+    check((sched.get("timers_peak") or 0) >= 20,
+          "在途定时器峰值 >= 20（20 路等待复用同一调度线程）",
+          str(sched.get("timers_peak")))
+    times = [leg["ext_final_sent_t"] for leg in s["legs"]]
+    check(all(t is not None for t in times), "20 路均有分机侧终态发出时刻")
+    check(all(1.0 <= t <= 2.6 for t in times if t is not None),
+          "20 路 200 均在各自时点(~1.5s)发出",
+          str([round(t, 2) for t in times if t is not None]))
+
+    # API 校验：撤销路数不能大于并发路数
+    status, _ = http("POST", f"{WEB_BASE}/api/bursts",
+                     {"count": 2, "cancel_count": 5, "cancel_delay": 0.5,
+                      "behavior": {"mode": "auto", "delay": 0.5,
+                                   "reject_code": 486, "late_delay": 0.5}})
+    check(status == 422, "cancel_count > count 被 422 拒绝", f"status={status}")
+
+
 def unit_checks() -> None:
     print("\n=== 单元检查：sipkit 报文往返 ===")
     from sipkit.sipmsg import serialize_message, SipMessage, parse_name_addr, uri_host_port
@@ -578,6 +943,10 @@ def main() -> int:
         scenario_6_late_answer_after_cancel_winner,
         scenario_7_late_after_deadline,
         scenario_8_race_both_answer,
+        scenario_9_burst_delay_partial_cancel,
+        scenario_10_burst_answer_after_cancel,
+        scenario_11_raw_retransmit_and_cancel,
+        scenario_12_burst_full_20_shared_scheduler,
     ]
     for fn in scenarios:
         try:
